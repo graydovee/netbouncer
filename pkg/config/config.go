@@ -22,6 +22,8 @@ type MonitorConfig struct {
 	// 流量历史持久化
 	HistoryInterval      int `yaml:"history_interval"`       // 采样间隔（秒），0 表示禁用历史持久化
 	HistoryRetentionDays int `yaml:"history_retention_days"` // 固定30天，容量不足时自动缩短
+	MaxTrackedIPs        int `yaml:"max_tracked_ips"`        // 内存中追踪的最大远端 IP 数，0 表示不限制，默认 16384
+	Snaplen              int `yaml:"snaplen"`                // pcap 抓包长度（字节），0 表示使用默认 128
 }
 
 // PolicyConfig 策略引擎配置

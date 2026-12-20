@@ -241,13 +241,36 @@ func (e *PolicyEngine) evaluate() error {
 
 	// mark/ban 动作需要评估；rate_limit 由内核常驻规则实现，无需评估
 	var evalPolicies []store.Policy
+	needPorts := false
 	for _, p := range policies {
 		if p.Action == store.PolicyActionBan || p.Action == store.PolicyActionMark {
 			evalPolicies = append(evalPolicies, p)
+			if p.Port > 0 || p.DistinctPorts > 0 || p.Protocol != store.ProtocolAny {
+				needPorts = true
+			}
 		}
 	}
+	// 无需评估的策略时直接跳过全量抓包快照拷贝并释放旧状态
+	if len(evalPolicies) == 0 {
+		e.mu.Lock()
+		if len(e.states) > 0 {
+			e.states = make(map[uint]map[string]*ipPolicyState)
+		}
+		e.mu.Unlock()
+		return nil
+	}
 
-	stats := e.monitor.GetStats()
+	var stats map[string]*core.TrafficStats
+	if !needPorts {
+		if mon, ok := e.monitor.(interface {
+			GetSummaryStats() map[string]*core.TrafficStats
+		}); ok {
+			stats = mon.GetSummaryStats()
+		}
+	}
+	if stats == nil {
+		stats = e.monitor.GetStats()
+	}
 
 	// 白名单 IP 跳过所有动作；已封禁 IP 不重复触发封禁
 	rules, err := e.net.rules()
@@ -255,6 +278,12 @@ func (e *PolicyEngine) evaluate() error {
 		return err
 	}
 	newlyBanned := map[string]bool{}
+
+	// 一次性取出旧状态映射，避免在循环内按 IP×策略重复加锁
+	e.mu.Lock()
+	oldStates := e.states
+	e.states = make(map[uint]map[string]*ipPolicyState)
+	e.mu.Unlock()
 
 	now := time.Now()
 	nextStates := make(map[uint]map[string]*ipPolicyState, len(evalPolicies))
@@ -270,6 +299,7 @@ func (e *PolicyEngine) evaluate() error {
 			bucketSecs = w
 		}
 
+		oldPolicyStates := oldStates[policy.ID]
 		policyStates := make(map[string]*ipPolicyState, len(stats))
 		for ip, st := range stats {
 			if rules.Allowed(ip) {
@@ -280,7 +310,7 @@ func (e *PolicyEngine) evaluate() error {
 			cur := matchStats(st, policy)
 			state, ok := policyStates[ip]
 			if !ok {
-				if old := e.takeState(policy.ID, ip); old != nil {
+				if old := oldPolicyStates[ip]; old != nil {
 					state = old
 				} else {
 					state = &ipPolicyState{}
@@ -304,7 +334,11 @@ func (e *PolicyEngine) evaluate() error {
 				connsIn:    deltaSub(cur.connsIn, state.prev.connsIn),
 				connsOut:   deltaSub(cur.connsOut, state.prev.connsOut),
 			}
-			state.prev = cur.clone()
+			if cur.portCum != nil {
+				state.prev = cur.clone()
+			} else {
+				state.prev = cur
+			}
 
 			if n := len(state.buckets); n > 0 && state.buckets[n-1].startTs == bucketStart {
 				b := &state.buckets[n-1]
@@ -403,19 +437,6 @@ func (e *PolicyEngine) evaluate() error {
 
 	// 刷新实时端口聚合
 	return nil
-}
-
-// takeState 从缓存中取出并移除指定策略的 IP 状态
-func (e *PolicyEngine) takeState(policyID uint, ip string) *ipPolicyState {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	ips, ok := e.states[policyID]
-	if !ok {
-		return nil
-	}
-	state := ips[ip]
-	delete(ips, ip)
-	return state
 }
 
 // matchStats 按策略的协议/端口匹配聚合统计

@@ -16,11 +16,11 @@ type deltaKey struct {
 	port      int
 }
 
-// At most 32MiB of capture increments plus 32MiB of writer retries are retained.
-const maxCaptureDeltas = (32 << 20) / 256
+// At most ~8MiB of capture increments plus ~8MiB of writer retries are retained.
+const maxCaptureDeltas = 32768
 
 func (m *Monitor) captureDelta(now time.Time, ip, proto string, port uint16, bytes uint64, sent bool) {
-	if !m.historyEnabled || isIPExcluded(ip, m.excludeSubnets) {
+	if !m.historyEnabled || m.isExcluded(ip) {
 		return
 	}
 	if m.historyDeltas == nil {
@@ -64,6 +64,10 @@ func (m *Monitor) DrainHistory(before int64) ([]HistoryDelta, []int64) {
 			delete(m.historyDeltas, k)
 		}
 	}
+	// Reset empty map so Go releases grown bucket memory after traffic/scan spikes.
+	if len(m.historyDeltas) == 0 && m.historyDeltas != nil {
+		m.historyDeltas = nil
+	}
 	keep := m.historyLost[:0]
 	for _, ts := range m.historyLost {
 		if ts < before {
@@ -78,12 +82,13 @@ func (m *Monitor) DrainHistory(before int64) ([]HistoryDelta, []int64) {
 func (m *Monitor) GetSummaryStats() map[string]*TrafficStats {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	now := time.Now()
 	out := make(map[string]*TrafficStats, len(m.stats))
 	for ip, st := range m.stats {
-		if isIPExcluded(ip, m.excludeSubnets) {
+		if m.isExcluded(ip) {
 			continue
 		}
-		out[ip] = &TrafficStats{RemoteIP: ip, LocalIP: st.localIP, BytesRecv: st.bytesRecv, BytesSent: st.bytesSent, PacketsRecv: st.packetsRecv, PacketsSent: st.packetsSent, BytesRecvPerSec: st.recvWindow.getRate(), BytesSentPerSec: st.sentWindow.getRate(), FirstSeen: st.firstSeen, LastSeen: st.lastSeen, Connections: st.connections, Protocols: map[string]*ProtoPortStats{}}
+		out[ip] = &TrafficStats{RemoteIP: ip, LocalIP: st.localIP, BytesRecv: st.bytesRecv, BytesSent: st.bytesSent, PacketsRecv: st.packetsRecv, PacketsSent: st.packetsSent, BytesRecvPerSec: st.recvWindow.rateAt(now), BytesSentPerSec: st.sentWindow.rateAt(now), FirstSeen: st.firstSeen, LastSeen: st.lastSeen, Connections: st.connections, Protocols: map[string]*ProtoPortStats{}}
 		for proto, p := range st.protocols {
 			out[ip].Protocols[proto] = p.toProtoPortStats()
 		}
@@ -93,11 +98,11 @@ func (m *Monitor) GetSummaryStats() map[string]*TrafficStats {
 func (m *Monitor) GetIPStats(ip string) *TrafficStats {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
-	if isIPExcluded(ip, m.excludeSubnets) {
+	if m.isExcluded(ip) {
 		return nil
 	}
 	if st := m.stats[ip]; st != nil {
-		return st.toTrafficStats()
+		return st.toTrafficStats(time.Now())
 	}
 	return nil
 }
@@ -108,12 +113,54 @@ func (m *Monitor) PortCounters() map[string]*TrafficStats {
 	defer m.mutex.RUnlock()
 	out := make(map[string]*TrafficStats, len(m.stats))
 	for ip, st := range m.stats {
-		if isIPExcluded(ip, m.excludeSubnets) {
+		if m.isExcluded(ip) {
 			continue
 		}
 		cp := &TrafficStats{RemoteIP: ip, Ports: map[string]map[uint16]*ProtoPortStats{}}
 		for proto, ports := range st.ports {
 			pm := map[uint16]*ProtoPortStats{}
+			for port, p := range ports {
+				pm[port] = p.toProtoPortStats()
+			}
+			cp.Ports[proto] = pm
+		}
+		out[ip] = cp
+	}
+	return out
+}
+
+// SnapshotStats returns summary and port counters under a single read lock and single scan.
+func (m *Monitor) SnapshotStats() map[string]*TrafficStats {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	now := time.Now()
+	out := make(map[string]*TrafficStats, len(m.stats))
+	for ip, st := range m.stats {
+		if m.isExcluded(ip) {
+			continue
+		}
+		cp := &TrafficStats{
+			RemoteIP:        ip,
+			LocalIP:         st.localIP,
+			BytesRecv:       st.bytesRecv,
+			BytesSent:       st.bytesSent,
+			PacketsRecv:     st.packetsRecv,
+			PacketsSent:     st.packetsSent,
+			BytesRecvPerSec: st.recvWindow.rateAt(now),
+			BytesSentPerSec: st.sentWindow.rateAt(now),
+			FirstSeen:       st.firstSeen,
+			LastSeen:        st.lastSeen,
+			Connections:     st.connections,
+			ConnsIn:         st.connsIn,
+			ConnsOut:        st.connsOut,
+			Protocols:       make(map[string]*ProtoPortStats, len(st.protocols)),
+			Ports:           make(map[string]map[uint16]*ProtoPortStats, len(st.ports)),
+		}
+		for proto, p := range st.protocols {
+			cp.Protocols[proto] = p.toProtoPortStats()
+		}
+		for proto, ports := range st.ports {
+			pm := make(map[uint16]*ProtoPortStats, len(ports))
 			for port, p := range ports {
 				pm[port] = p.toProtoPortStats()
 			}

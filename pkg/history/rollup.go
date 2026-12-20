@@ -12,15 +12,53 @@ import (
 func (s *Store) Maintain(ctx context.Context, cutoff int64) error {
 	s.writer.Lock()
 	defer s.writer.Unlock()
-	for _, pair := range [][2]int64{{Minute, TenMinutes}, {TenMinutes, Hour}} {
-		if err := s.roll(ctx, pair[0], pair[1], cutoff); err != nil {
+	tenMinBucket := cutoff - cutoff%TenMinutes
+	hourBucket := cutoff - cutoff%Hour
+	s.mu.Lock()
+	needTenMin := s.maintainDirty || s.lastTenMinCutoff != tenMinBucket
+	needHour := s.maintainDirty || s.lastHourCutoff != hourBucket
+	lastExpireAt := s.lastExpireAt
+	s.mu.Unlock()
+
+	if needTenMin {
+		if err := s.roll(ctx, Minute, TenMinutes, cutoff); err != nil {
+			s.mu.Lock()
+			s.maintainDirty = true
+			s.mu.Unlock()
 			s.failure(err)
 			return err
 		}
+		s.mu.Lock()
+		s.lastTenMinCutoff = tenMinBucket
+		s.mu.Unlock()
 	}
+	if needHour {
+		if err := s.roll(ctx, TenMinutes, Hour, cutoff); err != nil {
+			s.mu.Lock()
+			s.maintainDirty = true
+			s.mu.Unlock()
+			s.failure(err)
+			return err
+		}
+		s.mu.Lock()
+		s.lastHourCutoff = hourBucket
+		s.mu.Unlock()
+	}
+	s.mu.Lock()
+	s.maintainDirty = false
+	s.mu.Unlock()
+
 	now := time.Now().Unix()
 	s.catalog.Lock()
 	defer s.catalog.Unlock()
+	// Always checkpoint and close cold/idle shard connections so WAL stays bounded.
+	s.closeIdleConnectionsLocked(ctx, now)
+	if !needTenMin && !needHour && now-lastExpireAt < Hour {
+		return nil
+	}
+	s.mu.Lock()
+	s.lastExpireAt = now
+	s.mu.Unlock()
 	all, err := s.shards()
 	if err != nil {
 		return err
@@ -154,56 +192,36 @@ func (s *Store) roll(ctx context.Context, source, target, cutoff int64) error {
 	return nil
 }
 func (s *Store) rollBucket(ctx context.Context, v shard, target, ts int64) error {
-	s.catalog.RLock()
-	db, release, err := s.acquire(ctx, v.name, false)
-	if err != nil {
-		s.catalog.RUnlock()
+	if err := s.enforce(ctx, time.Now().Unix(), 256*1024); err != nil {
 		return err
 	}
+	s.catalog.RLock()
+	defer s.catalog.RUnlock()
+	db, release, err := s.acquire(ctx, v.name, false)
+	if err != nil {
+		return err
+	}
+	defer release()
 	var count, complete int
 	var seen int64
-	err = db.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(MIN(complete),0),COALESCE(MAX(last_seen),0) FROM coverage WHERE ts>=? AND ts<?", ts, ts+target).Scan(&count, &complete, &seen)
-	var metrics []metric
-	if err == nil {
-		var rows *sql.Rows
-		rows, err = db.QueryContext(ctx, `SELECT dim,ip,proto,port,SUM(bytes_in),SUM(bytes_out),SUM(packets_in),SUM(packets_out),MAX(last_seen) FROM metrics WHERE ts>=? AND ts<? GROUP BY dim,ip,proto,port`, ts, ts+target)
-		if err == nil {
-			for rows.Next() {
-				m := metric{}
-				m.key.ts = ts
-				if err = rows.Scan(&m.key.dim, &m.key.ip, &m.key.proto, &m.key.port, &m.in, &m.out, &m.pin, &m.pout, &m.seen); err != nil {
-					break
-				}
-				metrics = append(metrics, m)
-				if len(metrics) > 200000 {
-					err = fmt.Errorf("rollup bucket exceeds memory budget")
-					break
-				}
-			}
-			if err == nil {
-				err = rows.Err()
-			}
-			rows.Close()
-		}
-	}
-	release()
-	s.catalog.RUnlock()
-	if err != nil {
+	if err = db.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(MIN(complete),0),COALESCE(MAX(last_seen),0) FROM coverage WHERE ts>=? AND ts<?", ts, ts+target).Scan(&count, &complete, &seen); err != nil {
 		return err
 	}
 	if count != int(target/v.resolution) {
 		complete = 0
 	}
-	if err = s.enforce(ctx, time.Now().Unix(), int64(len(metrics))*384+256*1024); err != nil {
-		return err
-	}
-	s.catalog.RLock()
-	defer s.catalog.RUnlock()
 	dest, done, err := s.acquire(ctx, nameFor(target, ts), true)
 	if err != nil {
 		return err
 	}
 	defer done()
+	// Stream directly from source cursor into destination transaction (O(1) Go heap).
+	rows, err := db.QueryContext(ctx, `SELECT dim,ip,proto,port,SUM(bytes_in),SUM(bytes_out),SUM(packets_in),SUM(packets_out),MAX(last_seen) FROM metrics WHERE ts>=? AND ts<? GROUP BY dim,ip,proto,port`, ts, ts+target)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
 	tx, err := dest.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -214,11 +232,25 @@ func (s *Store) rollBucket(ctx context.Context, v shard, target, ts int64) error
 		return err
 	}
 	defer stmt.Close()
-	for _, m := range metrics {
-		k := m.key
-		if _, err = stmt.ExecContext(ctx, k.dim, ts, k.ip, k.proto, k.port, m.in, m.out, m.pin, m.pout, m.seen); err != nil {
+	rowCount := 0
+	for rows.Next() {
+		var dim, port int
+		var ip, proto string
+		var in, out, pin, pout uint64
+		var rowSeen int64
+		if err = rows.Scan(&dim, &ip, &proto, &port, &in, &out, &pin, &pout, &rowSeen); err != nil {
 			return err
 		}
+		if _, err = stmt.ExecContext(ctx, dim, ts, ip, proto, port, in, out, pin, pout, rowSeen); err != nil {
+			return err
+		}
+		rowCount++
+		if rowCount > 200000 {
+			return fmt.Errorf("rollup bucket exceeds memory budget")
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return err
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO coverage(ts,complete,last_seen) VALUES(?,?,?)", ts, complete, seen); err != nil {
 		return err
@@ -232,7 +264,7 @@ func (s *Store) rollBucket(ctx context.Context, v shard, target, ts int64) error
 		err = s.saveState()
 		s.mu.Unlock()
 	}
-	// Bound WAL size without waiting for active readers. Subsequent writes/checkpoints retry naturally.
-	_, _ = dest.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+	// Bound WAL size immediately without waiting for cold readers; Maintain will also TRUNCATE closed shards.
+	_, _ = dest.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
 	return err
 }

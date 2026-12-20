@@ -51,6 +51,8 @@ func DefaultConfig() *Config {
 			Timeout:              60 * 60 * 24, // 24小时
 			HistoryInterval:      60,           // 60秒采样一次
 			HistoryRetentionDays: 30,           // 1小时聚合层保留30天
+			MaxTrackedIPs:        16384,        // 内存中最多追踪 16384 个远端 IP
+			Snaplen:              128,          // 仅捕获包头（字节数取自 IP 头）
 		},
 		Policy: PolicyConfig{
 			EvalInterval: 10,           // 10秒评估一次

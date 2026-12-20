@@ -163,6 +163,10 @@ func TestCapacityEvictionAndDiskFullPause(t *testing.T) {
 	s := testStore(t)
 	old := time.Now().Unix()/3600*3600 - 24*3600
 	write(t, s, old, Delta{IP: "1.1.1.1", Proto: "tcp", Port: 80, BytesIn: 1})
+	// Checkpoint first so BudgetBytes is computed against the compacted shard size (excluding reclaimable WAL).
+	s.catalog.Lock()
+	s.checkpointColdLocked(context.Background(), time.Now().Unix())
+	s.catalog.Unlock()
 	s.opt.BudgetBytes = s.fileBytes(nameFor(Minute, old)) + 256*1024 - 1
 	now := time.Now().Unix()/60*60 - 60
 	write(t, s, now)
@@ -285,5 +289,31 @@ func TestRestartReportsPartialMinuteLossAndRecoversCommittedWatermark(t *testing
 	}
 	if now > ts+60 && !found {
 		t.Fatal("partial minute loss was silent")
+	}
+}
+
+func TestMaintainTruncatesWALAndClosesColdConnections(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	start := time.Now().Unix()/3600*3600 - 3*3600
+	for i := int64(0); i < 60; i++ {
+		write(t, s, start+i*60, Delta{IP: "1.1.1.1", Proto: "tcp", Port: 443, BytesIn: 100, PacketsIn: 1, LastSeen: start + i*60 + 1})
+	}
+	if err := s.Maintain(ctx, start+3600); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	_, hasColdMinute := s.conns[nameFor(Minute, start)]
+	s.mu.Unlock()
+	if hasColdMinute {
+		t.Fatal("cold minute shard connection was not closed during Maintain")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{nameFor(Minute, start), nameFor(TenMinutes, start), nameFor(Hour, start)} {
+		if st, err := os.Stat(filepath.Join(s.opt.Dir, name+"-wal")); err == nil && st.Size() != 0 {
+			t.Fatalf("WAL for %s not truncated on Close: %d bytes", name, st.Size())
+		}
 	}
 }

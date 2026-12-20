@@ -38,8 +38,9 @@ func TestHistoryClosedMinuteAndExcludedIP(t *testing.T) {
 }
 func TestRateWindowMemoryBoundedBySeconds(t *testing.T) {
 	w := newTrafficWindow(time.Minute)
+	now := time.Now()
 	for i := 0; i < 10000; i++ {
-		w.addPoint(100)
+		w.addPoint(now, 100)
 	}
 	if len(w.points) > 2 {
 		t.Fatalf("packet rate expanded window to %d", len(w.points))

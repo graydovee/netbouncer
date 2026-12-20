@@ -23,6 +23,12 @@ func (c *Config) Validate() error {
 	if c.Monitor.HistoryRetentionDays != 30 {
 		return fmt.Errorf("monitor.history_retention_days 固定为 30")
 	}
+	if c.Monitor.MaxTrackedIPs < 0 {
+		return fmt.Errorf("monitor.max_tracked_ips 不能为负数")
+	}
+	if c.Monitor.Snaplen < 0 || (c.Monitor.Snaplen > 0 && c.Monitor.Snaplen < 64) {
+		return fmt.Errorf("monitor.snaplen 必须为 0（默认 128）或不小于 64")
+	}
 	if c.History.BudgetBytes < 1<<20 || c.History.ReserveBytes < 1<<20 {
 		return fmt.Errorf("history 容量和预留空间必须至少为 1MiB")
 	}

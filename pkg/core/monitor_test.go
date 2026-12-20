@@ -1,6 +1,9 @@
 package core
 
 import (
+	"fmt"
+	"net"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -132,5 +135,108 @@ func TestUpdateStatsPortCapMerge(t *testing.T) {
 	other, ok := pm[0]
 	if !ok || other.BytesRecv != 100 {
 		t.Fatalf("溢出端口应并入端口 0（10 个端口 × 10 字节）: %+v", other)
+	}
+}
+
+func TestResolveServicePort(t *testing.T) {
+	m := newTestMonitor()
+	lp := &listeningPortSet{}
+	lp.set("tcp", 443)
+	lp.set("tcp", 7000)
+	lp.set("udp", 53)
+	m.listeningPorts.Store(lp)
+
+	// 入站包：始终记 dstPort（本机服务端口）
+	if got := m.resolveServicePort("tcp", 51234, 443, false); got != 443 {
+		t.Fatalf("inbound tcp got %d want 443", got)
+	}
+	// 出站回包：srcPort 在本机监听表中，归入 srcPort 而不是客户端随机临时端口 38127
+	if got := m.resolveServicePort("tcp", 443, 38127, true); got != 443 {
+		t.Fatalf("outbound reply tcp/443 got %d want 443", got)
+	}
+	if got := m.resolveServicePort("tcp", 7000, 37215, true); got != 7000 {
+		t.Fatalf("outbound reply tcp/7000 got %d want 7000", got)
+	}
+	// 本机主动外联：srcPort 不在监听表，仍记对端服务端口 dstPort
+	if got := m.resolveServicePort("tcp", 54321, 80, true); got != 80 {
+		t.Fatalf("outbound client tcp/80 got %d want 80", got)
+	}
+	// UDP 监听端口回包
+	if got := m.resolveServicePort("udp", 53, 49999, true); got != 53 {
+		t.Fatalf("outbound reply udp/53 got %d want 53", got)
+	}
+}
+
+func TestMaxTrackedIPsPreservesTopTalkers(t *testing.T) {
+	m := newTestMonitor()
+	m.maxTrackedIPs = 200
+
+	// 注入大流量 IP
+	topIP := "203.0.113.1"
+	m.updateStats(topIP, "10.0.0.1", "tcp", 443, 443, 100*1024*1024, false, true, false)
+
+	// 注入大量 100 字节小碎扫描 IP
+	for i := 0; i < 600; i++ {
+		ip := fmt.Sprintf("198.51.%d.%d", i/256, i%256)
+		m.updateStats(ip, "10.0.0.1", "tcp", 50000, 22, 100, false, true, false)
+	}
+
+	m.mutex.RLock()
+	total := len(m.stats)
+	_, keptTop := m.stats[topIP]
+	m.mutex.RUnlock()
+
+	if total > m.maxTrackedIPs {
+		t.Fatalf("stats exceeded cap: got %d want <= %d", total, m.maxTrackedIPs)
+	}
+	if !keptTop {
+		t.Fatal("top talker IP was evicted by scan flood")
+	}
+}
+
+func TestCleanupAndDrainResetEmptyMaps(t *testing.T) {
+	m := newTestMonitor()
+	m.historyEnabled = true
+	m.connectionTimeout = time.Second
+
+	m.updateStats("192.0.2.1", "10.0.0.1", "tcp", 50000, 443, 128, false, true, false)
+	deltas, _ := m.DrainHistory(time.Now().Unix() + 120)
+	if len(deltas) != 1 {
+		t.Fatalf("expected 1 delta, got %d", len(deltas))
+	}
+	if m.historyDeltas != nil {
+		t.Fatal("expected historyDeltas to be reset to nil after draining empty")
+	}
+
+	m.mutex.Lock()
+	m.stats["192.0.2.1"].lastSeen = time.Now().Add(-10 * time.Second)
+	m.mutex.Unlock()
+	m.cleanupInactiveConnections()
+	if len(m.stats) != 0 {
+		t.Fatalf("expected stats to be empty, got %d", len(m.stats))
+	}
+}
+
+func TestIsExcludedNetip(t *testing.T) {
+	m := newTestMonitor()
+	m.excludePrefixes = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("2001:db8::/32"),
+	}
+	_, v4, _ := net.ParseCIDR("192.168.0.0/16")
+	if !m.isExcluded("10.1.2.3") {
+		t.Fatal("expected 10.1.2.3 excluded")
+	}
+	if !m.isExcluded("::ffff:10.1.2.3") {
+		t.Fatal("expected IPv4-mapped IPv6 excluded")
+	}
+	if !m.isExcluded("2001:db8::1") {
+		t.Fatal("expected IPv6 excluded")
+	}
+	if m.isExcluded("1.1.1.1") {
+		t.Fatal("1.1.1.1 should not be excluded")
+	}
+	if !isIPExcluded("::ffff:192.168.1.5", []*net.IPNet{v4}) {
+		t.Fatal("expected legacy isIPExcluded to match IPv4-mapped IPv6")
 	}
 }

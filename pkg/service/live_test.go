@@ -111,3 +111,16 @@ func BenchmarkRuleIndex9000Rules10000IPs(b *testing.B) {
 		}
 	}
 }
+
+func TestCurrentLiveUpdatesAccessTimestamp(t *testing.T) {
+	env := newTestEnv(t)
+	if env.svc.lastLiveAccess.Load() != 0 {
+		t.Fatal("expected initial lastLiveAccess to be 0")
+	}
+	if _, err := env.svc.TrafficOverview(); err != nil {
+		t.Fatal(err)
+	}
+	if env.svc.lastLiveAccess.Load() == 0 {
+		t.Fatal("expected TrafficOverview to update lastLiveAccess")
+	}
+}

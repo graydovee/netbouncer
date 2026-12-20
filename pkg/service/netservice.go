@@ -55,10 +55,11 @@ type NetService struct {
 	history      *history.Store
 	ruleMu       sync.Mutex
 	ruleIndex    atomic.Pointer[RuleIndex]
-	liveMu       sync.Mutex
-	snapshotDone chan struct{}
-	live         atomic.Pointer[liveSnapshot]
-	historyCache queryCache
+	liveMu         sync.Mutex
+	snapshotDone   chan struct{}
+	live           atomic.Pointer[liveSnapshot]
+	lastLiveAccess atomic.Int64
+	historyCache   queryCache
 
 	// riskProvider 由策略引擎在装配时注入，可为 nil
 	riskProvider RiskProvider

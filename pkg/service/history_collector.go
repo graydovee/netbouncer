@@ -85,7 +85,7 @@ func (c *HistoryCollector) collect(ctx context.Context, before int64) error {
 	for _, b := range c.pending {
 		size += len(b.Deltas)*256 + 128
 	}
-	for size > 32<<20 && len(c.pending) > 0 {
+	for size > 8<<20 && len(c.pending) > 0 {
 		b := c.pending[0]
 		_ = c.history.RecordGap(b.TS, b.TS+60, "retry_buffer_overflow")
 		size -= len(b.Deltas)*256 + 128
@@ -102,6 +102,9 @@ func (c *HistoryCollector) collect(ctx context.Context, before int64) error {
 		}
 		c.pending[0] = history.Batch{}
 		c.pending = c.pending[1:]
+	}
+	if len(c.pending) == 0 {
+		c.pending = nil
 	}
 	if c.lastMaintained == before {
 		return nil

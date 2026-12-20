@@ -18,6 +18,9 @@ import (
 
 const schemaVersion = 1
 const maxConnections = 8
+const walAutocheckpointPages = 1000
+const journalSizeLimitBytes = 16 << 20
+const idleConnTTL = 2 * time.Minute
 
 var ErrCapacity = errors.New("history storage capacity exhausted")
 
@@ -39,14 +42,18 @@ type diskState struct {
 	LastCommit int64  `json:"last_commit"`
 }
 type Store struct {
-	opt     Options
-	writer  sync.Mutex
-	catalog sync.RWMutex // held for query lifetime; protects files from eviction
-	mu      sync.Mutex
-	conns   map[string]*connection
-	state   diskState
-	slots   chan struct{}
-	closed  bool
+	opt              Options
+	writer           sync.Mutex
+	catalog          sync.RWMutex // held for query lifetime; protects files from eviction
+	mu               sync.Mutex
+	conns            map[string]*connection
+	state            diskState
+	slots            chan struct{}
+	lastTenMinCutoff int64
+	lastHourCutoff   int64
+	lastExpireAt     int64
+	maintainDirty    bool
+	closed           bool
 }
 
 func Open(opt Options) (*Store, error) {
@@ -126,7 +133,7 @@ func (s *Store) Close() error {
 	s.closed = true
 	var errs []error
 	for _, c := range s.conns {
-		errs = append(errs, closeConnection(c))
+		errs = append(errs, closeConnectionCheckpoint(context.Background(), c))
 	}
 	s.conns = map[string]*connection{}
 	return errors.Join(errs...)
@@ -173,11 +180,32 @@ func (s *Store) shards() ([]shard, error) {
 // acquire reserves a bounded connection entry; never closes a file used by readers.
 func closeConnection(c *connection) error {
 	var errs []error
-	if c.db != nil {
-		errs = append(errs, c.db.Close())
-	}
 	if c.read != nil {
 		errs = append(errs, c.read.Close())
+		c.read = nil
+	}
+	if c.db != nil {
+		errs = append(errs, c.db.Close())
+		c.db = nil
+	}
+	return errors.Join(errs...)
+}
+func closeConnectionCheckpoint(ctx context.Context, c *connection) error {
+	var errs []error
+	// Close our cached reader first so it never blocks TRUNCATE checkpointing on our writer.
+	if c.read != nil {
+		errs = append(errs, c.read.Close())
+		c.read = nil
+	}
+	if c.db != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		cpCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, _ = c.db.ExecContext(cpCtx, "PRAGMA wal_checkpoint(TRUNCATE)")
+		cancel()
+		errs = append(errs, c.db.Close())
+		c.db = nil
 	}
 	return errors.Join(errs...)
 }
@@ -188,11 +216,11 @@ func (s *Store) openConnection(ctx context.Context, name string, write bool) (*s
 			return nil, err
 		}
 	}
-	dsn := (&url.URL{Scheme: "file", Path: path}).String() + "?_busy_timeout=1000&_cache_size=-2048&_foreign_keys=on"
+	dsn := (&url.URL{Scheme: "file", Path: path}).String()
 	if write {
-		dsn += "&_journal_mode=WAL&_synchronous=NORMAL"
+		dsn += "?_busy_timeout=2000&_cache_size=-8192&_foreign_keys=on&_journal_mode=WAL&_synchronous=NORMAL"
 	} else {
-		dsn += "&mode=ro&_query_only=1"
+		dsn += "?_busy_timeout=1000&_cache_size=-4096&_foreign_keys=on&mode=ro&_query_only=1"
 	}
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
@@ -203,6 +231,10 @@ func (s *Store) openConnection(ctx context.Context, name string, write bool) (*s
 	if err = schema(ctx, db, write); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if write {
+		_, _ = db.ExecContext(ctx, fmt.Sprintf("PRAGMA wal_autocheckpoint=%d", walAutocheckpointPages))
+		_, _ = db.ExecContext(ctx, fmt.Sprintf("PRAGMA journal_size_limit=%d", journalSizeLimitBytes))
 	}
 	return db, nil
 }
@@ -396,6 +428,18 @@ func (s *Store) enforce(ctx context.Context, now int64, reserve int64) error {
 	if err != nil {
 		return err
 	}
+	if total+reserve > s.opt.BudgetBytes || available < s.opt.ReserveBytes+uint64(reserve) {
+		// Reclaim un-checkpointed WAL on cold shards before deleting history files.
+		if s.checkpointColdLocked(ctx, now) {
+			total = 0
+			for _, sh := range all {
+				total += s.fileBytes(sh.name)
+			}
+			if a, e := s.opt.FreeSpace(s.opt.Dir); e == nil {
+				available = a
+			}
+		}
+	}
 	for _, v := range all {
 		if total+reserve <= s.opt.BudgetBytes && available >= s.opt.ReserveBytes+uint64(reserve) {
 			return nil
@@ -418,6 +462,46 @@ func (s *Store) enforce(ctx context.Context, now int64, reserve int64) error {
 		return ErrCapacity
 	}
 	return nil
+}
+
+// checkpointColdLocked truncates WAL and closes cached connections for cold shards (caller holds catalog.Lock).
+func (s *Store) checkpointColdLocked(ctx context.Context, now int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reclaimed := false
+	for name, c := range s.conns {
+		if c.users > 0 {
+			continue
+		}
+		v, ok := parseShard(name)
+		if !ok {
+			continue
+		}
+		if v.end <= now {
+			_ = closeConnectionCheckpoint(ctx, c)
+			delete(s.conns, name)
+			reclaimed = true
+		}
+	}
+	return reclaimed
+}
+
+// closeIdleConnectionsLocked closes idle shard connections (truncating WAL on writers) (caller holds catalog.Lock).
+func (s *Store) closeIdleConnectionsLocked(ctx context.Context, now int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cutoff := time.Now().Add(-idleConnTTL)
+	for name, c := range s.conns {
+		if c.users > 0 {
+			continue
+		}
+		v, ok := parseShard(name)
+		isCold := ok && v.end <= now
+		if isCold || c.used.Before(cutoff) {
+			_ = closeConnectionCheckpoint(ctx, c)
+			delete(s.conns, name)
+		}
+	}
 }
 
 type metricKey struct {

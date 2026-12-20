@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
@@ -10,6 +9,18 @@ import (
 
 	"github.com/graydovee/netbouncer/pkg/core"
 )
+
+const liveActiveWindow = 30 * time.Second
+
+type livePortKey struct {
+	proto string
+	port  uint16
+}
+type portCounterKey struct {
+	ip    string
+	proto string
+	port  uint16
+}
 
 type TrafficPage struct {
 	Items      []TrafficData `json:"items"`
@@ -31,15 +42,12 @@ type liveSnapshot struct {
 	rows     []TrafficData
 	overview LiveOverview
 	ports    []PortTraffic
-	previous map[string]portCounter
+	previous map[portCounterKey]portCounter
 }
 type portCounter struct{ in, out, conns uint64 }
 
 func (s *NetService) StartSnapshots(ctx context.Context) {
 	s.snapshotDone = make(chan struct{})
-	if _, err := s.refreshLive(); err != nil {
-		slog.Warn("实时快照初始化失败", "error", err)
-	}
 	go func() {
 		defer close(s.snapshotDone)
 		timer := time.NewTicker(5 * time.Second)
@@ -49,6 +57,10 @@ func (s *NetService) StartSnapshots(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
+				last := s.lastLiveAccess.Load()
+				if last == 0 || time.Since(time.Unix(0, last)) > liveActiveWindow {
+					continue
+				}
 				if _, err := s.refreshLive(); err != nil {
 					slog.Warn("实时快照刷新失败", "error", err)
 				}
@@ -57,6 +69,7 @@ func (s *NetService) StartSnapshots(ctx context.Context) {
 	}()
 }
 func (s *NetService) currentLive() (*liveSnapshot, error) {
+	s.lastLiveAccess.Store(time.Now().UnixNano())
 	if snap := s.live.Load(); snap != nil && time.Since(snap.at) < 10*time.Second {
 		return snap, nil
 	}
@@ -69,18 +82,33 @@ func (s *NetService) refreshLive() (*liveSnapshot, error) {
 		return snap, nil
 	}
 	var stats map[string]*core.TrafficStats
+	var portStats map[string]*core.TrafficStats
 	if mon, ok := s.monitor.(interface {
-		GetSummaryStats() map[string]*core.TrafficStats
+		SnapshotStats() map[string]*core.TrafficStats
 	}); ok {
-		stats = mon.GetSummaryStats()
+		stats = mon.SnapshotStats()
+		portStats = stats
 	} else {
-		stats = s.monitor.GetStats()
+		if mon, ok := s.monitor.(interface {
+			GetSummaryStats() map[string]*core.TrafficStats
+		}); ok {
+			stats = mon.GetSummaryStats()
+		} else {
+			stats = s.monitor.GetStats()
+		}
+		if mon, ok := s.monitor.(interface {
+			PortCounters() map[string]*core.TrafficStats
+		}); ok {
+			portStats = mon.PortCounters()
+		} else {
+			portStats = stats
+		}
 	}
 	rows, err := s.buildTrafficData(stats)
 	if err != nil {
 		return nil, err
 	}
-	snap := &liveSnapshot{at: time.Now(), rows: rows, previous: map[string]portCounter{}}
+	snap := &liveSnapshot{at: time.Now(), rows: rows, previous: map[portCounterKey]portCounter{}}
 	overview := LiveOverview{Total: len(rows), SnapshotID: snap.at.UnixMilli(), Protocols: []ProtoStat{}}
 	protos := map[string]*ProtoStat{}
 	for i := range snap.rows {
@@ -113,34 +141,29 @@ func (s *NetService) refreshLive() (*liveSnapshot, error) {
 	}
 	sort.Slice(overview.Protocols, func(i, j int) bool { return overview.Protocols[i].Proto < overview.Protocols[j].Proto })
 	snap.overview = overview
-	var portStats map[string]*core.TrafficStats
-	if mon, ok := s.monitor.(interface {
-		PortCounters() map[string]*core.TrafficStats
-	}); ok {
-		portStats = mon.PortCounters()
-	} else {
-		portStats = stats
-	}
 	elapsed := 5.0
 	previous := s.live.Load()
 	if previous != nil {
 		elapsed = snap.at.Sub(previous.at).Seconds()
+		if elapsed <= 0 {
+			elapsed = 5.0
+		}
 	}
 	type agg struct {
 		item    PortTraffic
 		clients map[string]uint64
 	}
-	ports := map[string]*agg{}
+	ports := map[livePortKey]*agg{}
 	for ip, st := range portStats {
 		for proto, pm := range st.Ports {
 			for port, p := range pm {
-				key := fmt.Sprintf("%s/%d", proto, port)
+				key := livePortKey{proto: proto, port: port}
 				a := ports[key]
 				if a == nil {
 					a = &agg{item: PortTraffic{Proto: proto, Port: int(port)}, clients: map[string]uint64{}}
 					ports[key] = a
 				}
-				id := ip + "/" + key
+				id := portCounterKey{ip: ip, proto: proto, port: port}
 				cur := portCounter{p.BytesRecv, p.BytesSent, p.ConnsIn + p.ConnsOut}
 				snap.previous[id] = cur
 				prev := portCounter{}

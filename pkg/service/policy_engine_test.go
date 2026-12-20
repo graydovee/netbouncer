@@ -3,6 +3,7 @@ package service
 import (
 	"testing"
 
+	"github.com/graydovee/netbouncer/pkg/config"
 	"github.com/graydovee/netbouncer/pkg/core"
 	"github.com/graydovee/netbouncer/pkg/store"
 )
@@ -203,5 +204,30 @@ func TestValidatePolicy(t *testing.T) {
 	}
 	if p.WindowSec != 300 || p.CooldownSec != 300 {
 		t.Fatalf("默认值错误: window=%d cooldown=%d", p.WindowSec, p.CooldownSec)
+	}
+}
+
+type countingMonitor struct {
+	calls int
+}
+
+func (c *countingMonitor) GetStats() map[string]*core.TrafficStats {
+	c.calls++
+	return map[string]*core.TrafficStats{"1.2.3.4": {RemoteIP: "1.2.3.4"}}
+}
+
+func TestEvaluateSkipsMonitorWhenNoEvalPolicies(t *testing.T) {
+	env := newTestEnv(t)
+	cm := &countingMonitor{}
+	engine := NewPolicyEngine(cm, env.svc.firewall, env.svc, env.svc.store, &config.PolicyConfig{EvalInterval: 10, RiskWindow: 3600})
+	engine.states[99] = map[string]*ipPolicyState{"1.2.3.4": {}}
+	if err := engine.evaluate(); err != nil {
+		t.Fatal(err)
+	}
+	if cm.calls != 0 {
+		t.Fatalf("expected 0 monitor calls with no eval policies, got %d", cm.calls)
+	}
+	if len(engine.states) != 0 {
+		t.Fatalf("expected stale policy states cleared, got %d", len(engine.states))
 	}
 }
