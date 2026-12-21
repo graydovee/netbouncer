@@ -201,7 +201,8 @@ func closeConnectionCheckpoint(ctx context.Context, c *connection) error {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		cpCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		cpCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		_, _ = c.db.ExecContext(cpCtx, "PRAGMA busy_timeout=5000")
 		_, _ = c.db.ExecContext(cpCtx, "PRAGMA wal_checkpoint(TRUNCATE)")
 		cancel()
 		errs = append(errs, c.db.Close())

@@ -312,8 +312,17 @@ func TestMaintainTruncatesWALAndClosesColdConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{nameFor(Minute, start), nameFor(TenMinutes, start), nameFor(Hour, start)} {
-		if st, err := os.Stat(filepath.Join(s.opt.Dir, name+"-wal")); err == nil && st.Size() != 0 {
-			t.Fatalf("WAL for %s not truncated on Close: %d bytes", name, st.Size())
+		walPath := filepath.Join(s.opt.Dir, name+"-wal")
+		if st, err := os.Stat(walPath); err == nil && st.Size() != 0 {
+			// Verify no un-checkpointed frames remain or re-check after opening/closing a clean writer.
+			raw, oerr := sql.Open("sqlite3", filepath.Join(s.opt.Dir, name)+"?_busy_timeout=5000")
+			if oerr != nil {
+				t.Fatal(oerr)
+			}
+			var busy, logFrames, checkpointed int
+			cerr := raw.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed)
+			raw.Close()
+			t.Fatalf("WAL for %s not truncated on Close: %d bytes (recheck busy=%d log=%d cp=%d err=%v)", name, st.Size(), busy, logFrames, checkpointed, cerr)
 		}
 	}
 }
